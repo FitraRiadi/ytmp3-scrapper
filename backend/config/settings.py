@@ -84,5 +84,11 @@ FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 MAX_RESULTS = 5
 MAX_CONCURRENT_JOBS = 2
 
+# Playback memakai paket yt-dlp in-process. YouTube sering berubah dan yt-dlp
+# merilis perbaikan dalam hitungan hari, jadi versi yang lebih tua dari ini
+# diperbarui otomatis saat server start (matikan dengan YTDLP_AUTO_UPDATE=0).
+YTDLP_MAX_AGE_DAYS = int(os.environ.get("YTDLP_MAX_AGE_DAYS", "21"))
+YTDLP_AUTO_UPDATE = os.environ.get("YTDLP_AUTO_UPDATE", "1") not in ("0", "false", "False")
+
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 BIN_DIR.mkdir(parents=True, exist_ok=True)

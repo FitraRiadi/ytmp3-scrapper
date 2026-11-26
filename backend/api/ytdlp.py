@@ -7,9 +7,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
+from datetime import date
 from pathlib import Path
 
 from django.conf import settings
@@ -20,6 +22,27 @@ _lock = threading.RLock()
 _version: str | None = None
 _ffmpeg: str | None = None
 _ffmpeg_checked = False
+
+# Paket yt-dlp in-process. Binary 22 MB di bin/ butuh ~9 detik hanya untuk
+# boot (PyInstaller unpack + scan antivirus) di setiap panggilan, jadi jalur
+# playback memakai modul Python dan binary hanya dipakai untuk konversi MP3.
+_module = None
+_module_checked = False
+
+EXTRACT_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "noprogress": True,
+    "format": "bestaudio[ext=m4a]/bestaudio",
+    "socket_timeout": 20,
+    "skip_download": True,
+    "retries": 3,
+}
+
+# Daftar kandidat pencarian: metadata saja, tanpa mengekstrak URL audio tiap
+# hasil. Mengekstrak 5 kandidat penuh butuh ~8 detik; flat hanya ~1 detik,
+# lalu kandidat terbaik di-resolve sekali di panggilan terpisah.
+FLAT_OPTS = {**EXTRACT_OPTS, "extract_flat": "in_playlist"}
 
 _stream_lock = threading.Lock()
 _stream_cache: dict[str, tuple[str, float]] = {}
@@ -74,10 +97,123 @@ def ensure_ytdlp(force: bool = False) -> Path:
         return path
 
 
+def _ytdlp_module():
+    """Modul yt_dlp kalau terpasang, kalau tidak ``None`` (pakai binary)."""
+    global _module, _module_checked
+    with _lock:
+        if not _module_checked:
+            _module_checked = True
+            try:
+                import yt_dlp  # noqa: PLC0415
+            except ImportError:
+                _module = None
+            else:
+                _module = yt_dlp
+        return _module
+
+
+def _extract(target: str) -> dict:
+    """Ambil info satu video/hasil pencarian lewat modul (tanpa subprocess)."""
+    module = _ytdlp_module()
+    if module is None:
+        raise RuntimeError("Modul yt-dlp tidak terpasang.")
+    with module.YoutubeDL(EXTRACT_OPTS) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
+def _flat_extract(target: str) -> dict:
+    """Versi ringan ``_extract``: metadata kandidat, tanpa URL audio."""
+    module = _ytdlp_module()
+    if module is None:
+        raise RuntimeError("Modul yt-dlp tidak terpasang.")
+    with module.YoutubeDL(FLAT_OPTS) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
+def _direct_url(info: dict) -> str:
+    """URL media langsung dari hasil extract_info."""
+    url = info.get("url") or ""
+    if not url:
+        formats = info.get("requested_formats") or []
+        url = (formats[0].get("url") or "") if formats else ""
+    return url
+
+
+def module_version() -> str | None:
+    """Versi paket yt-dlp terpasang, tanpa mengimpor modulnya (cepat)."""
+    try:
+        from importlib.metadata import version as dist_version  # noqa: PLC0415
+
+        return dist_version("yt-dlp")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def module_age_days() -> int | None:
+    """Umur build yt-dlp dalam hari; versinya berformat tanggal (2026.11.23)."""
+    raw = module_version() or ""
+    try:
+        year, month, day = (int(part) for part in raw.split(".")[:3])
+        return (date.today() - date(year, month, day)).days
+    except (ValueError, TypeError):
+        return None
+
+
+def update_module() -> tuple[bool, str]:
+    """``pip install -U yt-dlp`` untuk jalur playback in-process."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "yt-dlp"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            **popen_kwargs(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or "").strip()[-300:]
+    return True, module_version() or ""
+
+
+def startup_check() -> dict:
+    """Deteksi versi yt-dlp saat server start, perbarui kalau sudah basi.
+
+    YouTube sering mengubah sisi mereka dan yt-dlp merilis perbaikan dalam
+    hitungan hari. Modul yang sudah di-import tidak bisa diganti di proses
+    yang sedang berjalan, jadi pemeriksaan dilakukan sebelum request pertama
+    dan ``pip install`` di sini langsung dipakai oleh import berikutnya.
+    """
+    current = module_version()
+    age = module_age_days()
+    status = {"version": current, "ageDays": age, "updated": False}
+    if current is None:
+        return status
+
+    print(f"[yt-dlp] modul {current} ({age} hari)" if age is not None else f"[yt-dlp] modul {current}", flush=True)
+
+    max_age = int(getattr(settings, "YTDLP_MAX_AGE_DAYS", 21))
+    if age is not None and age > max_age and getattr(settings, "YTDLP_AUTO_UPDATE", True):
+        print(f"[yt-dlp] build lebih dari {max_age} hari, memperbarui...", flush=True)
+        ok, detail = update_module()
+        if ok:
+            status.update(version=detail, ageDays=module_age_days(), updated=True)
+            print(f"[yt-dlp] diperbarui ke {detail}", flush=True)
+        else:
+            print(f"[yt-dlp] gagal memperbarui: {detail}", flush=True)
+    return status
+
+
 def version() -> str | None:
     global _version
     with _lock:
         if _version is not None:
+            return _version
+        detected = module_version()
+        if detected:
+            _version = detected
             return _version
         try:
             out = subprocess.run(
@@ -179,6 +315,24 @@ def search(query: str, limit: int = 5) -> list[dict]:
     limit = max(1, min(int(limit or 5), settings.MAX_RESULTS))
     is_url = _is_youtube_url(query)
 
+    if not is_url and _ytdlp_module() is not None:
+        try:
+            payload = _flat_extract(f"ytsearch{limit}:{query}")
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(_short_error(str(exc))) from exc
+        results, seen = [], set()
+        for entry in payload.get("entries") or []:
+            item = _normalize(entry)
+            if not item or item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            results.append(item)
+            if len(results) >= limit:
+                break
+        if results:
+            return results
+        raise RuntimeError("Tidak ada hasil dari YouTube.")
+
     args = (
         [query, "--dump-single-json", "--no-playlist", "--no-warnings", "--no-flat-playlist"]
         if is_url
@@ -225,6 +379,11 @@ def search(query: str, limit: int = 5) -> list[dict]:
 # ------------------------------------------------------------------ #
 # stream langsung (tanpa file MP3)
 # ------------------------------------------------------------------ #
+def _cache_stream(video_id: str, url: str) -> None:
+    with _stream_lock:
+        _stream_cache[video_id] = (url, _url_expiry(url))
+
+
 def _url_expiry(url: str) -> float:
     """Ambil waktu kedaluwarsa dari parameter expire= milik URL googlevideo."""
     match = re.search(r"[?&]expire=(\d+)", url)
@@ -253,6 +412,16 @@ def resolve_stream(video_id: str, force: bool = False) -> str:
             if expires_at <= now:
                 _stream_cache.pop(key, None)
 
+    module = _ytdlp_module()
+    if module is not None:
+        # In-process: tidak ada boot binary ~9 detik per play.
+        info = _extract(f"https://www.youtube.com/watch?v={video_id}")
+        url = _direct_url(info)
+        if not url:
+            raise RuntimeError("Tidak ada URL audio.")
+        _cache_stream(video_id, url)
+        return url
+
     stdout, stderr = _run(
         [
             f"https://www.youtube.com/watch?v={video_id}",
@@ -277,8 +446,7 @@ def resolve_stream(video_id: str, force: bool = False) -> str:
         detail = " ".join((stderr or "").strip().splitlines()[-3:]) or "Tidak ada URL audio."
         raise RuntimeError(_short_error(detail))
 
-    with _stream_lock:
-        _stream_cache[video_id] = (url, _url_expiry(url))
+    _cache_stream(video_id, url)
     return url
 
 
@@ -288,6 +456,100 @@ def clear_stream_cache(video_id: str | None = None) -> None:
             _stream_cache.pop(video_id, None)
         else:
             _stream_cache.clear()
+
+
+def _search_result_item(info: dict) -> dict:
+    """Bentuk item hasil pencarian yang sama dengan ``_normalize``."""
+    video_id = info.get("id") or ""
+    return {
+        "id": video_id,
+        "title": info.get("title") or "Tanpa judul",
+        "channel": info.get("channel") or info.get("uploader") or "Unknown",
+        "channelVerified": bool(info.get("channel_is_verified")),
+        "duration": int(info.get("duration") or 0),
+        "thumbnail": info.get("thumbnail")
+        or f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "live": bool(info.get("live_status") and info["live_status"] != "not_live"),
+    }
+
+
+def resolve_search(query: str, limit: int = 1) -> dict:
+    """Cari di YouTube dan langsung ambil URL audio kandidat teratas.
+
+    Satu panggilan ke paket yt-dlp in-process, tanpa boot binary ~9 detik.
+    Kandidat yang dikembalikan sudah membawa URL audio langsung, jadi
+    ``/api/stream/<id>`` tidak perlu resolve ulang. ``limit`` > 1 ikut
+    di-resolve (masing-masing menambah ~2-3 detik), tapi Musicly memakai 1.
+    """
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("Kata kunci kosong")
+
+    target = query if _is_youtube_url(query) else f"ytsearch{max(1, int(limit or 1))}:{query}"
+
+    if _ytdlp_module() is not None:
+        try:
+            info = _extract(target)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(_short_error(str(exc))) from exc
+
+        entries = info.get("entries") if info.get("_type") == "playlist" else [info]
+        results = []
+        for entry in entries or []:
+            if not entry or len(entry.get("id") or "") != 11:
+                continue
+            url = _direct_url(entry)
+            if url:
+                _cache_stream(entry["id"], url)
+            results.append({**_search_result_item(entry), "resolved": bool(url)})
+        if results:
+            return {"results": results}
+        raise RuntimeError("Tidak ada hasil dari YouTube.")
+
+    stdout, stderr = _run(
+        [
+            f"ytsearch1:{query}",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio",
+            "--no-playlist",
+            "--no-warnings",
+            "--print",
+            "%(id)s\u001f%(duration)s\u001f%(channel)s\u001f%(channel_is_verified)s\u001f%(title)s\u001f%(url)s",
+            "--socket-timeout",
+            "20",
+            "--extractor-retries",
+            "2",
+        ],
+        timeout=90,
+    )
+
+    for line in (stdout or "").splitlines():
+        parts = line.split("\u001f")
+        if len(parts) < 6:
+            continue
+        video_id, duration, channel, verified, title, url = parts[:6]
+        if len(video_id) != 11 or not url.startswith("http"):
+            continue
+        _cache_stream(video_id, url)
+        return {
+            "results": [
+                {
+                    "id": video_id,
+                    "title": title or "Tanpa judul",
+                    "channel": channel or "Unknown",
+                    "channelVerified": verified == "True",
+                    "duration": int(float(duration)) if duration.replace(".", "", 1).isdigit() else 0,
+                    "thumbnail": f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+                    "url": f"https://www.youtube.com/watch?v={video_id}",
+                    "live": False,
+                    "resolved": True,
+                }
+            ]
+        }
+
+    detail = " ".join((stderr or "").strip().splitlines()[-3:]) or "Tidak ada hasil dari YouTube."
+    raise RuntimeError(_short_error(detail))
 
 
 def _short_error(text: str) -> str:

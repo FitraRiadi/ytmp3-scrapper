@@ -63,6 +63,7 @@ def health(request):
         {
             "ok": True,
             "ytdlp": ytdlp.version(),
+            "ytdlpAgeDays": ytdlp.module_age_days(),
             "ffmpeg": bool(ytdlp.find_ffmpeg()),
             "database": db_ok,
             "downloadDir": str(storage.download_dir()),
@@ -112,7 +113,14 @@ def search(request):
         return HttpResponseNotAllowed(["POST"])
     try:
         body = _json_body(request)
-        results = ytdlp.search(body.get("query", ""), body.get("limit", settings.MAX_RESULTS))
+        query = body.get("query", "")
+        limit = body.get("limit", settings.MAX_RESULTS)
+        if body.get("resolve"):
+            # Search + resolve in one yt-dlp run: the top candidate's audio URL
+            # is cached, so the follow-up /api/stream call needs no subprocess.
+            results = ytdlp.resolve_search(query)["results"]
+        else:
+            results = ytdlp.search(query, limit)
 
         # tandai hasil yang MP3-nya sudah pernah dikonversi
         for item in results:
