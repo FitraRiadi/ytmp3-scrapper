@@ -76,9 +76,11 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
 # ---------------------------------------------------------------- #
 # konfigurasi aplikasi
 # ---------------------------------------------------------------- #
-DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR") or (PROJECT_ROOT / "downloads"))
-PREFERENCES_FILE = PROJECT_ROOT / "data" / "preferences.json"
-BIN_DIR = PROJECT_ROOT / "bin"
+# Read-only hosts (Vercel) point this at a writable directory such as /tmp.
+WRITABLE_ROOT = Path(os.environ.get("WRITABLE_ROOT") or PROJECT_ROOT)
+DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR") or (WRITABLE_ROOT / "downloads"))
+PREFERENCES_FILE = WRITABLE_ROOT / "data" / "preferences.json"
+BIN_DIR = WRITABLE_ROOT / "bin"
 YTDLP_BIN = BIN_DIR / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 MAX_RESULTS = 5
