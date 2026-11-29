@@ -16,6 +16,7 @@ from django.http import (
     Http404,
     HttpResponse,
     HttpResponseNotAllowed,
+    HttpResponseRedirect,
     JsonResponse,
     StreamingHttpResponse,
 )
@@ -348,6 +349,14 @@ def stream(request, video_id: str):
         return _error("ID tidak valid", 400)
     if request.method not in ("GET", "HEAD"):
         return HttpResponseNotAllowed(["GET", "HEAD"])
+
+    # Serverless hosts kill a response after ~60s, so callers on those hosts ask
+    # for the googlevideo URL and let the browser stream it directly.
+    if request.GET.get("redirect"):
+        try:
+            return HttpResponseRedirect(ytdlp.resolve_stream(video_id))
+        except Exception as exc:  # noqa: BLE001
+            return _error(f"Gagal stream: {exc}", 502)
 
     range_value = request.headers.get("Range")
 
