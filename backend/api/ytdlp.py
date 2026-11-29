@@ -29,6 +29,37 @@ _ffmpeg_checked = False
 _module = None
 _module_checked = False
 
+def _host_opts() -> dict:
+    """Opsi auth/jaringan untuk host yang dianggap bot oleh YouTube.
+
+    IP datacenter (Vercel) ditolak dengan "Sign in to confirm you're not a
+    bot", jadi identitas dan jalur keluar harus datang dari env.
+    """
+    opts: dict = {}
+    proxy = os.environ.get("YTDLP_PROXY")
+    if proxy:
+        opts["proxy"] = proxy
+
+    cookies = os.environ.get("YTDLP_COOKIES_FILE") or ""
+    blob = os.environ.get("YTDLP_COOKIES") or ""
+    if blob:
+        try:
+            path = Path(settings.WRITABLE_ROOT) / "cookies.txt"
+            path.write_text(blob.replace("\\n", "\n"), encoding="utf-8")
+            cookies = str(path)
+        except OSError as exc:
+            print(f"[yt-dlp] gagal menulis cookies: {exc}")
+    if cookies:
+        opts["cookiefile"] = cookies
+
+    clients = [c.strip() for c in (os.environ.get("YTDLP_PLAYER_CLIENT") or "").split(",") if c.strip()]
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+    return opts
+
+
+HOST_OPTS = _host_opts()
+
 EXTRACT_OPTS = {
     "quiet": True,
     "no_warnings": True,
@@ -37,6 +68,7 @@ EXTRACT_OPTS = {
     "socket_timeout": 20,
     "skip_download": True,
     "retries": 3,
+    **HOST_OPTS,
 }
 
 # Daftar kandidat pencarian: metadata saja, tanpa mengekstrak URL audio tiap
